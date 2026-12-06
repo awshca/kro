@@ -147,7 +147,8 @@ declarative configuration: a `scale` block under the CRD version's
 `subresources`, naming a `specReplicasPath`, a `statusReplicasPath`, and an
 optional `labelSelectorPath`. kro therefore needs only to:
 
-1. let an RGD author opt in and supply those paths,
+1. let an RGD author opt in and supply those paths (via markers or an explicit
+   block — see the API section),
 2. emit the `scale` subresource on the generated CRD, and
 3. validate — at RGD admission — that the named paths exist and have the types
    the apiserver requires.
@@ -161,9 +162,36 @@ as a user `kubectl edit`, and `forEach` re-expands on the next reconcile.
 
 ### Design details
 
-#### API
+#### API — two candidate surfaces
 
-A new optional field on the RGD `Schema`:
+There are two ways to let an author declare the scale paths. **The
+marker-based form below is the preferred surface** (suggested by @ellistarn on
+the original KREP-007, [#866](https://github.com/kubernetes-sigs/kro/pull/866));
+the explicit block is a simpler alternative that the current reference
+implementation uses. Both drive the identical generated-CRD output, so the
+choice is purely about authoring ergonomics and can be settled in review.
+
+**Option A — subresource-aware SimpleSchema markers (preferred).** Rather than a
+new top-level keyword, the scale paths are expressed as markers on the fields
+themselves, reusing the SimpleSchema marker channel kro already has. This keeps
+the scale wiring next to the fields it points at and introduces no new schema
+keyword:
+
+```yaml
+schema:
+  spec:
+    count: integer | default=1 minimum=0 subresource:autoscaling/v1.Scale:specReplicasPath
+  status:
+    replicas: integer | subresource:autoscaling/v1.Scale:statusReplicasPath
+    selector: string | subresource:autoscaling/v1.Scale:labelSelectorPath   # optional, for HPA
+```
+
+kro collects the three marked paths while transforming SimpleSchema and feeds
+them into the same CRD synthesis + validation described below. The marker form
+generalizes cleanly if other subresource-style wiring is added later.
+
+**Option B — an explicit `scale` block (current reference implementation).** A
+single optional field on the RGD `Schema`:
 
 ```go
 // Scale, when set, adds a scale subresource to the generated CRD.
@@ -179,11 +207,27 @@ type ScaleSubresource struct {
 }
 ```
 
-The field maps one-to-one onto Kubernetes'
+```yaml
+schema:
+  spec:
+    count: integer | default=1 minimum=0
+  status:
+    replicas: ${size(tenants)}
+  scale:
+    specReplicasPath: .spec.count
+    statusReplicasPath: .status.replicas
+    # labelSelectorPath: .status.selector   # optional, for HPA
+```
+
+The block maps one-to-one onto Kubernetes'
 `CustomResourceSubresourceScale`. It is `nil` by default, so RGDs that do not
 opt in are entirely unaffected. Each path carries a kubebuilder pattern marker
 (`^\.spec(\.field)+$` / `^\.status(\.field)+$`) so malformed paths are rejected
 by the apiserver's own CRD validation.
+
+Whichever surface is chosen, the label selector is a **string** status field
+holding a serialized label selector — this is what the `autoscaling/v1.Scale`
+API expects and matches the clarification reached on [#866](https://github.com/kubernetes-sigs/kro/pull/866).
 
 #### CRD synthesis
 
@@ -317,6 +361,15 @@ deliberately projected from real resources, not a number kro invented.
 
 ## Discussion and notes
 
+- **Prior art:** this revisits the original KREP-007 by @tjamet
+  ([#866](https://github.com/kubernetes-sigs/kro/pull/866)), which proposed the
+  Scale subresource plus an optional **"RGD Set"** abstraction to replicate
+  instances and control rollout. That PR was auto-closed as stale (not rejected
+  on merit); @jakobmoellerdev noted it could be revisited. This proposal keeps
+  the Scale-subresource half and realizes the "replicate instances" half through
+  the existing `forEach` rather than a new Set type — but the Set/rollout
+  direction remains open for discussion. The marker syntax here follows
+  @ellistarn's suggestion on that PR.
 - The fleet pattern builds directly on collections (`forEach`, KREP-2).
 - Progressive scale-up/down rollout interacts with Propagation Control
   (KREP-006); controlled per-item rollout is future work, not part of this
